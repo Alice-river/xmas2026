@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Alice-river
+# SPDX-License-Identifier: MIT
+
+import itertools
+import math
+import os
+import random
+import select
+import shutil
+import signal
+import sys
+import termios
+import time
+import tty
+
+VERSION = "1.0"
+FPS = 20
+LATE = 300
+COLS, ROWS = 46, 16
+MIN_COLS, MIN_ROWS = 12, 10
+INFO = f"""\
+xmas2026 {VERSION}
+Merry Christmas to all, and to all a good on-call.
+
+Press q to quit.
+
+License: MIT
+https://github.com/Alice-river/xmas2026"""
+GREETING = "~ Merry Christmas ~"
+TRACKS = bytes.fromhex("0d5424091e521145310d4d49141b4d453b6f333b0e")
+
+WHITE = (255, 255, 255)
+SNOW = (225, 235, 250)
+GROUND = (191, 199, 212)
+TRODDEN = (125, 140, 170)
+NEEDLE = (25, 125, 50)
+SHADOW = (6, 40, 18)
+BARK = (135, 85, 45), (70, 42, 22)
+GOLD = (255, 225, 80)
+LIGHTS = [(255, 60, 60), (255, 200, 50), (70, 150, 255), (255, 90, 210), (70, 240, 230)]
+
+# offset from the trunk, width, paper, ribbon
+GIFTS = [
+    (-13, 7, (190, 35, 50), (255, 215, 90)),
+    (6, 5, (45, 90, 200), (240, 240, 255)),
+    (12, 7, (130, 50, 170), (255, 170, 210)),
+]
+
+
+def dim(color, k):
+    return tuple(min(255, int(c * k)) for c in color)
+
+
+def blend(color, light, k):
+    return tuple(min(255, int(c + l * k)) for c, l in zip(color, light))
+
+
+class Scene:
+    def __init__(self, cols, rows):
+        self.cols = cols
+        self.rows = rows
+        self.mid = cols // 2
+        self.floor = rows - 2
+        self.trail = self.mid - len(TRACKS) // 2
+        self.walked = None
+        self.drift = [0.6 + 0.4 * math.sin(x / 7) for x in range(cols)]
+        self.flakes = [self.flake(random.uniform(0, rows))
+                       for _ in range(max(10, cols * rows // 45))]
+        self.grow()
+
+    def flake(self, y=0):
+        # x, y, closeness, sway
+        return [random.uniform(0, self.cols), y, random.random(), random.uniform(0, math.tau)]
+
+    def grow(self):
+        tier = max(2, min(9, (self.floor - 2) // 3, (self.cols - 4) // 4))
+        height = 3 * tier
+        trunk = 2 if self.floor - height > 4 else 1
+        self.top = self.floor - trunk - height
+        self.needles = {}
+        self.bulbs = {}
+        for row in range(height):
+            half = 1 + row // tier * tier // 2 + row % tier
+            y = self.top + row
+            for dx in range(-half, half + 1):
+                pos = self.mid + dx, y
+                edge = {-half: "/", half: "\\"}.get(dx)
+                self.needles[pos] = (edge or random.choice("^^*'\"<>"),
+                                     dim(NEEDLE, random.uniform(0.65, 1.1)))
+                if not edge and (dx + row * 3) % 7 == 0:
+                    self.bulbs[pos] = len(self.bulbs), random.random()
+
+    def glow(self, y, n, seed, t):
+        """Brightness of bulb n, from 0 to 1. The pattern changes every 6 seconds."""
+        if self.trail > 0 and seed < (t - LATE) / 60 + 1:
+            return 0
+        pattern = int(t / 6) % 4
+        if pattern == 0:
+            return 0.5 + 0.5 * math.sin(t * (2 + 3 * seed) + seed * 40)
+        if pattern == 1:
+            return max(0, math.sin(t * 5 - (y - self.top) * 0.6))
+        if pattern == 2:
+            return 1 if (n - int(t * 3)) % len(LIGHTS) in (0, 3) else 0.1
+        return 0.5 + 0.5 * math.sin(t * 3)
+
+    def step(self, t):
+        wind = 0.12 * math.sin(t * 0.35)
+        for i, (x, y, near, sway) in enumerate(self.flakes):
+            x = (x + wind + 0.12 * math.sin(t * 1.5 + sway)) % self.cols
+            y += 0.1 + 0.22 * near
+            self.flakes[i] = [x, y, near, sway]
+            col = int(x)
+            if y >= self.floor + 1 - self.drift[col]:
+                # let it slide into the lowest neighbouring column
+                around = range(max(0, col - 1), min(self.cols, col + 2))
+                low = min(around, key=self.drift.__getitem__)
+                self.drift[low] = min(2.6, self.drift[low] + 0.08)
+                self.flakes[i] = self.flake()
+
+        if self.walked is None and t > LATE and self.trail > 0:
+            if min(self.drift[self.trail:self.trail + len(TRACKS)]) >= 2:
+                self.walked = t
+
+    def draw(self, t):
+        self.cells = {}
+        self.draw_snow(front=False)
+        self.draw_tree(t)
+        self.draw_star(t)
+        if self.cols >= 40:
+            self.draw_gifts()
+        self.draw_ground(t)
+        self.draw_snow(front=True)
+        return [self.render(y) for y in range(self.rows)]
+
+    def put(self, x, y, ch, fg=None, bg=None):
+        self.cells[x, y] = ch, fg, bg
+
+    def draw_snow(self, front):
+        for x, y, near, _ in self.flakes:
+            if (near > 0.8) == front:
+                pos = int(x), int(y)
+                bg = self.cells.get(pos, (None,) * 3)[2]
+                ch = "*" if front else "+" if near > 0.55 else "."
+                self.put(*pos, ch, dim(SNOW, 0.4 + 0.6 * near), bg)
+
+    def draw_tree(self, t):
+        level = {pos: self.glow(pos[1], n, seed, t) for pos, (n, seed) in self.bulbs.items()}
+
+        # each bulb tints the needles around it
+        fg = {pos: color for pos, (_, color) in self.needles.items()}
+        bg = dict.fromkeys(self.needles, SHADOW)
+        for (x, y), (n, _) in self.bulbs.items():
+            light = LIGHTS[n % len(LIGHTS)]
+            for dx in range(-2, 3):
+                for dy in range(-1, 2):
+                    pos = x + dx, y + dy
+                    if pos in fg:
+                        k = 0.45 * level[x, y] / (1 + abs(dx) + 2 * abs(dy))
+                        fg[pos] = blend(fg[pos], light, k)
+                        bg[pos] = blend(bg[pos], light, k / 2)
+
+        for pos, (ch, _) in self.needles.items():
+            self.put(*pos, ch, fg[pos], bg[pos])
+        for pos, (n, _) in self.bulbs.items():
+            k = level[pos]
+            if k > 0.7 and random.random() < 0.05:
+                self.put(*pos, "*", WHITE, bg[pos])
+            else:
+                color = dim(LIGHTS[n % len(LIGHTS)], 0.35 + 0.65 * k)
+                self.put(*pos, "O" if k > 0.6 else "o", blend(color, WHITE, k * k / 4), bg[pos])
+
+        bottom = max(y for _, y in self.needles)
+        for y in range(bottom + 1, self.floor + 1):
+            for x in range(self.mid - 2, self.mid + 3):
+                self.put(x, y, "|", *BARK)
+
+    def draw_star(self, t):
+        pulse = 0.75 + 0.25 * math.sin(t * 4)
+        rays = ["\\|/", "--*--"] if pulse > 0.8 else ["-*-"]
+        for y, line in enumerate(rays, self.top - len(rays)):
+            for x, ch in enumerate(line, self.mid - len(line) // 2):
+                self.put(x, y, ch, dim(GOLD, pulse if ch == "*" else pulse * 0.8))
+
+    def draw_gifts(self):
+        for offset, width, paper, ribbon in GIFTS:
+            left = self.mid + offset
+            knot = left + width // 2
+            for x in range(left, left + width):
+                for y in (self.floor - 1, self.floor):
+                    self.put(x, y, " ", bg=ribbon if x == knot else paper)
+            for x, ch in enumerate("o8o", knot - 1):
+                self.put(x, self.floor - 2, ch, ribbon)
+
+    def draw_ground(self, t):
+        for x, depth in enumerate(self.drift):
+            full = int(depth)
+            for y in range(self.floor - full + 1, self.floor + 1):
+                self.put(x, y, " ", bg=dim(SNOW, 0.92))
+            y = self.floor - full
+            rest = depth - full
+            if rest > 0.25 and self.cells.get((x, y), (None,) * 3)[2] is None:
+                self.put(x, y, "." if rest < 0.6 else ":", SNOW)
+            self.put(x, self.rows - 1, " ", bg=GROUND)
+
+        if self.walked is not None:
+            steps = int((t - self.walked) * 2)
+            for i, (a, b) in enumerate(zip(TRACKS[:steps], itertools.cycle(GREETING))):
+                self.put(self.trail + i, self.floor, chr(a ^ ord(b)), TRODDEN, dim(SNOW, 0.92))
+
+        for i, ch in enumerate(GREETING):
+            color = (190, 20, 40) if (i + int(t * 3)) % 2 else (10, 110, 50)
+            self.put(self.mid - len(GREETING) // 2 + i, self.rows - 1, ch, color, GROUND)
+
+    def render(self, y):
+        out = []
+        style = None
+        for x in range(self.cols):
+            ch, *new = self.cells.get((x, y), (" ", None, None))
+            if new != style:
+                fg, bg = style = new
+                out.append("\033[0")
+                if fg:
+                    out.append(";38;2;%d;%d;%d" % fg)
+                if bg:
+                    out.append(";48;2;%d;%d;%d" % bg)
+                out.append("m")
+            out.append(ch)
+        return "".join(out) + "\033[0m\033[K"
+
+
+def write(text):
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
+def rewind(scene, cols):
+    """Move back to the first line of the last frame."""
+    # lines wrap if the terminal got narrower since then
+    lines = scene.rows * math.ceil(scene.cols / cols)
+    return "\r\033[%dA" % (lines - 1)
+
+
+def quit_pressed():
+    if not sys.stdin.isatty() or not select.select([sys.stdin], [], [], 0)[0]:
+        return False
+    keys = os.read(sys.stdin.fileno(), 64)
+    return not keys or b"q" in keys.lower()
+
+
+def play():
+    stop = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.append(True))
+
+    scene = size = None
+    start = time.monotonic()
+    while not stop and not quit_pressed():
+        t = time.monotonic() - start
+        last, size = size, shutil.get_terminal_size()
+        home = rewind(scene, size.columns) if scene else "\r"
+        if size != last:
+            write(home + "\033[J")
+            home = "\r"
+            # stay clear of the last column and line, or the terminal scrolls
+            cols = max(MIN_COLS, min(COLS, size.columns - 1))
+            rows = max(MIN_ROWS, min(ROWS, size.lines - 1))
+            if not scene or (cols, rows) != (scene.cols, scene.rows):
+                scene = Scene(cols, rows)
+
+        scene.step(t)
+        # mode 2026 (really) makes the terminal show each frame in one go
+        write("\033[?2026h" + home + "\r\n".join(scene.draw(t)) + "\033[?2026l")
+        time.sleep(max(0, 1 / FPS - (time.monotonic() - start - t)))
+
+    if scene:
+        write("\r\n")
+
+
+def main():
+    args = sys.argv[1:]
+    if args in (["-i"], ["--info"]):
+        print(INFO)
+        return
+    if args:
+        sys.exit("usage: xmas2026 [-i | --info]")
+
+    if not sys.stdout.isatty():
+        sys.exit("xmas2026: output is not a terminal")
+    size = shutil.get_terminal_size()
+    if size.columns <= MIN_COLS or size.lines <= MIN_ROWS:
+        sys.exit("xmas2026: terminal is too small")
+
+    interactive = sys.stdin.isatty()
+    if interactive:
+        saved = termios.tcgetattr(sys.stdin)
+        tty.setcbreak(sys.stdin)
+    write("\033[?25l")
+    try:
+        play()
+    finally:
+        write("\033[0m\033[?25h")
+        if interactive:
+            termios.tcsetattr(sys.stdin, termios.TCSAFLUSH, saved)
+
+
+if __name__ == "__main__":
+    main()
